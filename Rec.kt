@@ -140,7 +140,8 @@ class Rec : Service() {
       if (!busy || left <= 0) {
         if (shown) wm.removeView(t)
         if (busy) ui.postDelayed({ if (busy) try { begin(mic) } catch (e: Exception) {
-          Toast.makeText(this, "فشل التسجيل: ${e.message}", 1).show(); stopRec() } }, 300)
+          p.edit().putString("err", e.stackTraceToString().take(1200)).apply()
+          stopRec(); startActivity(Intent(this, Main::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }, 300)
         return
       }
       t.text = "$left"
@@ -206,30 +207,30 @@ class Rec : Service() {
 
   @android.annotation.SuppressLint("MissingPermission")
   private fun audio(inner: Boolean, mic: Boolean) {
-    val fmt = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(44100).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+    val fmt = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(44100).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
     val sources = mutableListOf<AudioRecord>()
     if (inner) sources += AudioRecord.Builder().setAudioFormat(fmt).setBufferSizeInBytes(32768).setAudioPlaybackCaptureConfig(
       AudioPlaybackCaptureConfiguration.Builder(projection!!).addMatchingUsage(AudioAttributes.USAGE_MEDIA)
         .addMatchingUsage(AudioAttributes.USAGE_GAME).addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()).build()
     if (mic) sources += AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.MIC).setAudioFormat(fmt).setBufferSizeInBytes(32768).build()
-    val af = MediaFormat.createAudioFormat("audio/mp4a-latm", 44100, 1).apply {
-      setInteger("bitrate", 128000); setInteger("aac-profile", 2); setInteger("max-input-size", 8192)
+    val af = MediaFormat.createAudioFormat("audio/mp4a-latm", 44100, 2).apply {
+      setInteger("bitrate", 192000); setInteger("aac-profile", 2); setInteger("max-input-size", 8192)
     }
     val enc = MediaCodec.createEncoderByType("audio/mp4a-latm").apply { configure(af, null, null, 1); start() }
     sources.forEach { it.startRecording() }
     threads += thread {
       var track = -1; var last = 0L
-      val mix = ShortArray(1024); val tmp = ShortArray(1024)
+      val mix = ShortArray(2048); val tmp = ShortArray(2048)
       while (running) {
         mix.fill(0)
         for (s in sources) {
-          val n = s.read(tmp, 0, 1024)
+          val n = s.read(tmp, 0, 2048)
           for (k in 0 until n) mix[k] = (mix[k] + tmp[k]).coerceIn(-32768, 32767).toShort()
         }
         val i = enc.dequeueInputBuffer(10_000)
         if (i >= 0) {
           enc.getInputBuffer(i)!!.apply { clear(); order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().put(mix) }
-          enc.queueInputBuffer(i, 0, 2048, now(), 0)
+          enc.queueInputBuffer(i, 0, 4096, now(), 0)
         }
         drain(enc, track, last).let { track = it.first; last = it.second }
       }
@@ -243,7 +244,7 @@ class Rec : Service() {
     busy = false; running = false
     threads.forEach { it.join(1000) }; threads.clear()
     display?.release(); display = null
-    video?.run { stop(); release() }; video = null
+    video?.run { runCatching { stop() }; release() }; video = null
     val ok = muxing && runCatching { muxer!!.stop() }.isSuccess
     muxer?.release(); muxer = null; muxing = false
     file?.close(); file = null
