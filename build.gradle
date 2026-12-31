@@ -1,0 +1,12 @@
+plugins {
+  id 'com.android.application' version '8.5.2'
+  id 'org.jetbrains.kotlin.android' version '1.9.24'
+}
+android {
+  namespace 'com.my.rec'
+  compileSdk 34
+  defaultConfig { applicationId 'com.my.rec'; minSdk 29; targetSdk 34; versionCode 1; versionName '1.0' }
+  sourceSets { main { manifest.srcFile 'AndroidManifest.xml'; java.srcDirs = ['src']; res.srcDirs = ['res'] } }
+  compileOptions { sourceCompatibility 17; targetCompatibility 17 }
+  kotlinOptions { jvmTarget = '17' }
+}
