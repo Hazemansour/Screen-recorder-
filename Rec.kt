@@ -30,6 +30,7 @@ class Rec : Service() {
   private var display: VirtualDisplay? = null
   private var video: MediaCodec? = null
   private var muxer: MediaMuxer? = null
+  private var heat: PowerManager.OnThermalStatusChangedListener? = null
   private var file: ParcelFileDescriptor? = null
   private var uri: Uri? = null
   private var tracks = 0
@@ -163,11 +164,11 @@ class Rec : Service() {
     val vf = MediaFormat.createVideoFormat("video/avc", w, h).apply {
       setInteger("color-format", MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
       setInteger("bitrate", p.getInt("bit", 4) * 1_000_000)
-      setInteger("frame-rate", fps); setFloat("max-fps-to-encoder", fps.toFloat())
+      setInteger("frame-rate", fps); setInteger("priority", 0); setInteger("operating-rate", fps); setInteger("bitrate-mode", 1); setFloat("max-fps-to-encoder", fps.toFloat())
       setInteger("i-frame-interval", 2); setLong("repeat-previous-frame-after", 1_000_000L / fps)
     }
     val values = ContentValues().apply {
-      put("_display_name", "rec_${System.currentTimeMillis()}.mp4"); put("mime_type", "video/mp4"); put("relative_path", "Movies/ScreenRec")
+      put("_display_name", "rec_${System.currentTimeMillis()}.mp4"); put("mime_type", "video/mp4"); put("relative_path", "Movies/ScreenRec"); put("is_pending", 1)
     }
     uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
     file = contentResolver.openFileDescriptor(uri!!, "rw")
@@ -181,13 +182,16 @@ class Rec : Service() {
     running = true
     display = projection!!.createVirtualDisplay("rec", w, h, m.densityDpi, 16, surface, null, null)
     val v = video!!
-    threads += thread { var t = -1; var last = 0L; while (running) t = drain(v, t, last).also { last = it.second }.first }
+    threads += thread { var t = -1; var last = 0L; val info = MediaCodec.BufferInfo(); while (running) t = drain(v, t, last, info, 50_000).also { last = it.second }.first }
     if (need == 2) audio(inner, mic)
+    heat = PowerManager.OnThermalStatusChangedListener { level ->
+      val rate = p.getInt("bit", 4) * 1_000_000
+      video?.setParameters(Bundle().apply { putInt("video-bitrate", if (level >= PowerManager.THERMAL_STATUS_SEVERE) rate / 2 else rate) })
+    }.also { getSystemService(PowerManager::class.java).addThermalStatusListener(mainExecutor, it) }
   }
 
-  private fun drain(c: MediaCodec, track: Int, last: Long): Pair<Int, Long> {
-    val info = MediaCodec.BufferInfo()
-    val n = c.dequeueOutputBuffer(info, 10_000)
+  private fun drain(c: MediaCodec, track: Int, last: Long, info: MediaCodec.BufferInfo, wait: Long): Pair<Int, Long> {
+    val n = c.dequeueOutputBuffer(info, wait)
     if (n == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) synchronized(this) {
       val t = muxer!!.addTrack(c.outputFormat)
       if (++tracks == need) { muxer!!.start(); muxing = true }
@@ -207,19 +211,20 @@ class Rec : Service() {
 
   @android.annotation.SuppressLint("MissingPermission")
   private fun audio(inner: Boolean, mic: Boolean) {
-    val fmt = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(44100).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
+    val fmt = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
     val sources = mutableListOf<AudioRecord>()
     if (inner) sources += AudioRecord.Builder().setAudioFormat(fmt).setBufferSizeInBytes(32768).setAudioPlaybackCaptureConfig(
       AudioPlaybackCaptureConfiguration.Builder(projection!!).addMatchingUsage(AudioAttributes.USAGE_MEDIA)
         .addMatchingUsage(AudioAttributes.USAGE_GAME).addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()).build()
     if (mic) sources += AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.MIC).setAudioFormat(fmt).setBufferSizeInBytes(32768).build()
-    val af = MediaFormat.createAudioFormat("audio/mp4a-latm", 44100, 2).apply {
+    val af = MediaFormat.createAudioFormat("audio/mp4a-latm", 48000, 2).apply {
       setInteger("bitrate", 192000); setInteger("aac-profile", 2); setInteger("max-input-size", 8192)
     }
     val enc = MediaCodec.createEncoderByType("audio/mp4a-latm").apply { configure(af, null, null, 1); start() }
     sources.forEach { it.startRecording() }
     threads += thread {
-      var track = -1; var last = 0L
+      var track = -1; var last = 0L; val info = MediaCodec.BufferInfo()
+      Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
       val mix = ShortArray(2048); val tmp = ShortArray(2048)
       while (running) {
         mix.fill(0)
@@ -232,7 +237,7 @@ class Rec : Service() {
           enc.getInputBuffer(i)!!.apply { clear(); order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().put(mix) }
           enc.queueInputBuffer(i, 0, 4096, now(), 0)
         }
-        drain(enc, track, last).let { track = it.first; last = it.second }
+        drain(enc, track, last, info, 0).let { track = it.first; last = it.second }
       }
       sources.forEach { it.stop(); it.release() }
       enc.stop(); enc.release()
@@ -242,13 +247,14 @@ class Rec : Service() {
   private fun stopRec() {
     if (!busy) return
     busy = false; running = false
+    heat?.let { getSystemService(PowerManager::class.java).removeThermalStatusListener(it) }; heat = null
     threads.forEach { it.join(1000) }; threads.clear()
     display?.release(); display = null
     video?.run { runCatching { stop() }; release() }; video = null
     val ok = muxing && runCatching { muxer!!.stop() }.isSuccess
     muxer?.release(); muxer = null; muxing = false
     file?.close(); file = null
-    uri?.let { if (!ok) contentResolver.delete(it, null, null) else Toast.makeText(this, "اتحفظ في Movies/ScreenRec", 1).show() }
+    uri?.let { if (!ok) contentResolver.delete(it, null, null) else contentResolver.update(it, ContentValues().apply { put("is_pending", 0) }, null, null); if (ok) Toast.makeText(this, "اتحفظ في Movies/ScreenRec", 1).show() }
     uri = null
     projection?.stop(); projection = null
     paused = false
