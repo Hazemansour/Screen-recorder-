@@ -16,6 +16,14 @@ import android.widget.*
 fun round(color: Int, r: Float) = GradientDrawable().apply { setColor(color); cornerRadius = r }
 
 class Main : Activity() {
+  override fun onResume() {
+    super.onResume()
+    val p = getSharedPreferences("s", 0)
+    val err = p.getString("err", null) ?: return
+    p.edit().remove("err").apply()
+    AlertDialog.Builder(this).setTitle("فشل التسجيل (صوّر الرسالة دي)").setMessage(err).setPositiveButton("تمام", null).show()
+  }
+
   override fun onCreate(b: Bundle?) {
     super.onCreate(b)
     val p = getSharedPreferences("s", 0)
